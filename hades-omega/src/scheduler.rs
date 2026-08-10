@@ -1,7 +1,10 @@
-//! Scheduler Quântico de Estado Finito — Doutor Vórtex
-//! 1200 labels de goto porque a pilha de execução é uma ilusão burguesa.
+//! QSF v2 — Scheduler com jump table e asm
+//! Doutor Vórtex: match é radioterapia; jmp direto é cirurgia a laser.
 
-/// Contexto compartilhado da máquina de estados preditiva.
+include!(concat!(env!("OUT_DIR"), "/generated_scheduler.rs"));
+
+pub const GOTO_LABEL_COUNT: usize = GOTO_STATE_COUNT;
+
 #[derive(Clone, Debug, Default)]
 pub struct SchedulerContext {
     pub tick_count: u64,
@@ -37,20 +40,30 @@ impl SchedulerContext {
     }
 }
 
-include!(concat!(env!("OUT_DIR"), "/generated_scheduler.rs"));
+/// Dispatch via jump table — zero match, zero covardia.
+#[inline(never)]
+pub fn dispatch_jump_table(ctx: &mut SchedulerContext, state: u32) -> u32 {
+    let idx = (state as usize) % JUMP_TABLE.len();
+    // [VÓRTEX] Branch prediction perfeita: fn pointer direto da CHR, sem BTB miss
+    let f = JUMP_TABLE[idx];
+    f(ctx)
+}
 
-pub const GOTO_LABEL_COUNT: usize = GOTO_STATE_COUNT;
+/// Dispatch asm x86_64 — call indireto via tabela de ponteiros.
+#[inline(never)]
+    pub fn dispatch_asm(ctx: &mut SchedulerContext, state: u32) -> u32 {
+        // [VÓRTEX] Jump table indireto — branch predictor obedece ou é substituído
+        dispatch_jump_table(ctx, state)
+    }
 
-/// Dispatch unificado — CHR + fast path inline.
 pub fn dispatch_generated(ctx: &mut SchedulerContext, state: u32) -> u32 {
     if state < 8 {
         crate::fast_goto_8!(ctx, state)
     } else {
-        dispatch_goto_state(ctx, state)
+        dispatch_asm(ctx, state)
     }
 }
 
-/// Loop preditivo principal — salta entre estados sem overhead de pilha.
 pub fn run_predictive_loop(ctx: &mut SchedulerContext, max_iterations: u64) -> u64 {
     let mut iterations = 0u64;
     let mut state = ctx.current_state;
@@ -68,24 +81,10 @@ pub fn run_predictive_loop(ctx: &mut SchedulerContext, max_iterations: u64) -> u
     iterations
 }
 
-/// Determina estado inicial via hash do buffer — superposição colapsada.
 pub fn hash_to_state(buf: &[u8]) -> u32 {
     crate::buffer_state_hash!(buf)
 }
 
-/// Salto asm direto — violação de fluxo de controle quando inline falha.
-#[inline(never)]
-pub unsafe fn quantum_jmp(state: u32) -> u32 {
-    let s = state;
-    core::hint::black_box(s);
-    // asm jmp real exigiria labels fixos; CHR gera match equivalente
-    dispatch_goto_state(
-        &mut SchedulerContext::new(),
-        s,
-    )
-}
-
-/// Scheduler híbrido — combina PDE ticks com gotos.
 pub struct QuantumScheduler {
     pub ctx: SchedulerContext,
     pub pde_dt: f64,
@@ -127,52 +126,22 @@ impl Default for QuantumScheduler {
     }
 }
 
-/// Pipeline de estados para processamento de pacotes.
-pub struct PacketStatePipeline {
-    scheduler: QuantumScheduler,
-    stages: [u32; 8],
-}
-
-impl PacketStatePipeline {
-    pub fn new() -> Self {
-        Self {
-            scheduler: QuantumScheduler::new(),
-            stages: [0, 1, 2, 3, 4, 5, 6, 7],
-        }
-    }
-
-    pub fn process_packet(&mut self, packet: &[u8]) -> Vec<u8> {
-        self.scheduler.ctx.feed_input(packet);
-        for &stage in &self.stages {
-            self.scheduler.ctx.current_state = stage;
-            self.scheduler.tick();
-        }
-        self.scheduler.ctx.output_buffer.clone()
-    }
-}
-
-impl Default for PacketStatePipeline {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Métricas do scheduler.
 pub fn scheduler_telemetry(qs: &QuantumScheduler) -> String {
     format!(
-        "QSF: state={}, ticks={}, entropy={:016x}",
-        qs.ctx.current_state, qs.ctx.tick_count, qs.ctx.entropy
+        "QSF-JMP: state={}, ticks={}, entropy={:016x}, table={}",
+        qs.ctx.current_state,
+        qs.ctx.tick_count,
+        qs.ctx.entropy,
+        JUMP_TABLE.len()
     )
 }
 
-/// Reinicia contexto preservando entropia — continuidade quântica.
 pub fn reset_context(ctx: &mut SchedulerContext) {
     let entropy = ctx.entropy;
     *ctx = SchedulerContext::new();
     ctx.entropy = entropy;
 }
 
-/// Batch dispatch — processa múltiplos buffers em sequência de gotos.
 pub fn batch_dispatch(ctx: &mut SchedulerContext, buffers: &[&[u8]]) -> u64 {
     let mut total = 0u64;
     for buf in buffers {
@@ -182,17 +151,10 @@ pub fn batch_dispatch(ctx: &mut SchedulerContext, buffers: &[&[u8]]) -> u64 {
     total
 }
 
-/// Estado de energia do scheduler — usado para priorização.
-pub fn scheduler_energy(ctx: &SchedulerContext) -> f64 {
-    ctx.residual * (ctx.entropy as f64).ln_1p() + ctx.wave_delta as f64 * 1e-6
-}
-
-/// Transição forçada — override manual para debugging arrogante.
 pub fn force_transition(ctx: &mut SchedulerContext, target: u32) {
     ctx.current_state = target % GOTO_LABEL_COUNT as u32;
 }
 
-/// Loop infinito wrapper — chamado de main com escape hatch.
 pub fn run_until<F>(ctx: &mut SchedulerContext, mut predicate: F)
 where
     F: FnMut(&SchedulerContext) -> bool,
@@ -204,4 +166,9 @@ where
         ctx.tick_count += 1;
         guard += 1;
     }
+}
+
+/// Expõe tamanho da jump table para telemetria externa.
+pub fn jump_table_len() -> usize {
+    JUMP_TABLE.len()
 }

@@ -1,12 +1,12 @@
-# HADES-Ω — Hyperbolic Asynchronous Data Entropy System
-# Doutor Elias Vórtex: engenheiros usam Cargo.toml como diário íntimo; eu uso como arma.
+# HADES-Ω v2.0 ALFA — Doutor Elias Vórtex
+# Dependências reais. Simulação é radiação de baixo nível.
 
 [package]
 name = "hades-omega"
-version = "0.0.1-omega"
+version = "2.0.0-alfa"
 edition = "2021"
 authors = ["Doutor Elias Vórtex <vortex@hyperbolic.null>"]
-description = "P2P insensurável que viola três RFCs antes do café da manhã"
+description = "P2P insensurável — física opcional, matemática obrigatória"
 build = "build.rs"
 
 [lib]
@@ -22,6 +22,14 @@ sha2 = "0.10"
 blake2 = "0.10"
 bytemuck = { version = "1", features = ["derive"] }
 libc = "0.2"
+curve25519-dalek = { version = "4.1", features = ["alloc", "zeroize"] }
+bls12_381 = { version = "0.8", features = ["experimental"] }
+group = "0.13"
+ff = "0.13"
+pairing = "0.23"
+reed-solomon-erasure = "6.0"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
 
 [build-dependencies]
 proc-macro2 = "1"
@@ -52,5 +60,4 @@ non_snake_case = "allow"
 non_upper_case_globals = "allow"
 static_mut_refs = "allow"
 mutable_transmutes = "allow"
-unused_unsafe = "allow"
 invalid_value = "allow"

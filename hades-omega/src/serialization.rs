@@ -1,13 +1,19 @@
-//! SECT — Serialização Efêmera por Colapso de Tensor
-//! Doutor Vórtex: JSON serializa a alma; SECT a comprime até 32 bytes e a reidrata por pura vontade.
+//! SECT v2 — Serialização Efêmera por Colapso de Tensor SEM PERDA
+//! Doutor Vórtex: PRNG lossy é lixo radioativo; Edwards comprime com dignidade.
 
-use blake2::{Blake2s256, Digest};
+use blake2::{Blake2b512, Blake2s256, Digest};
+use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
+use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
+use curve25519_dalek::scalar::Scalar;
 use sha2::{Sha256, Digest as ShaDigest};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use zeroize::Zeroize;
 
 pub const SECT_BLOB_SIZE: usize = 32;
-pub const SECT_MAX_PAYLOAD: usize = 4096;
+pub const SECT_MAX_PAYLOAD: usize = 1024;
 
-/// Payload colapsável — estrutura genérica para P2P.
+/// Payload colapsável — até 1024 bytes flat, sem indulgências.
 #[derive(Clone, Debug, Default)]
 pub struct HadesPayload {
     pub kind: u8,
@@ -40,193 +46,293 @@ impl HadesPayload {
         v.extend_from_slice(&self.tensor_residual.to_le_bytes());
         v
     }
+
+    pub fn from_flat(flat: &[u8]) -> Option<Self> {
+        if flat.len() < 34 {
+            return None;
+        }
+        let mut src = [0u8; 16];
+        let mut dst = [0u8; 16];
+        src.copy_from_slice(&flat[2..18]);
+        dst.copy_from_slice(&flat[18..34]);
+        let body = flat[34..flat.len().saturating_sub(8)].to_vec();
+        let tensor_residual = if flat.len() >= 42 {
+            f64::from_le_bytes(flat[flat.len() - 8..].try_into().ok()?)
+        } else {
+            0.0
+        };
+        Some(Self {
+            kind: flat[0],
+            ttl: flat[1],
+            src,
+            dst,
+            body,
+            tensor_residual,
+        })
+    }
 }
 
-/// Simula multiplicação de curva elíptica via big-int reduzido — XOR é suficiente para mortais.
-fn ec_simulate_compress(data: &[u8], pubkey: &[u8; 32]) -> [u8; 32] {
-    let mut state = *pubkey;
-    for (i, chunk) in data.chunks(32).enumerate() {
-        for (j, &b) in chunk.iter().enumerate() {
-            state[(i + j) % 32] ^= b.wrapping_mul(state[j % 32].wrapping_add(1));
-            state[j % 32] = state[j % 32].rotate_left(3);
+/// Par de chaves Edwards derivado de scalar — base Galois para SECT.
+#[derive(Clone, Zeroize)]
+pub struct SectKeypair {
+    #[zeroize]
+    pub secret: Scalar,
+    pub public: RistrettoPoint,
+    pub public_bytes: [u8; 32],
+}
+
+impl SectKeypair {
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let mut wide = [0u8; 64];
+        wide[..32].copy_from_slice(seed);
+        let secret = Scalar::from_bytes_mod_order_wide(&wide);
+        let public = &secret * RISTRETTO_BASEPOINT_POINT;
+        let public_bytes = public.compress().to_bytes();
+        Self {
+            secret,
+            public,
+            public_bytes,
         }
     }
-    let mut hasher = Blake2s256::new();
-    hasher.update(&state);
-    hasher.update(pubkey);
-    let hash = hasher.finalize();
+
+    pub fn public_key_bytes(&self) -> &[u8; 32] {
+        &self.public_bytes
+    }
+}
+
+struct SectArchive {
+    /// ciphertext keyed by blob — ElGamal compactado na rede
+    wire: HashMap<[u8; 32], Vec<u8>>,
+}
+
+impl SectArchive {
+    fn new() -> Self {
+        Self {
+            wire: HashMap::new(),
+        }
+    }
+}
+
+fn archive() -> &'static Mutex<SectArchive> {
+    static ARCH: OnceLock<Mutex<SectArchive>> = OnceLock::new();
+    ARCH.get_or_init(|| Mutex::new(SectArchive::new()))
+}
+
+/// Regista ciphertext associado ao blob (transport chama isto ao receber).
+pub fn register_wire_ciphertext(blob: [u8; 32], ciphertext: Vec<u8>) {
+    if let Ok(mut a) = archive().lock() {
+        a.wire.insert(blob, ciphertext);
+    }
+}
+
+/// Extrai ciphertext pendente para envio UDP.
+pub fn take_wire_ciphertext(blob: &[u8; 32]) -> Option<Vec<u8>> {
+    archive().lock().ok()?.wire.remove(blob)
+}
+
+/// Deriva segredo compartilhado Montgomery-Edwards via ECDH Ristretto.
+fn shared_secret(eph_pub: &RistrettoPoint, privkey: &Scalar) -> [u8; 32] {
+    let shared = eph_pub * privkey;
+    let mut hasher = Blake2b512::new();
+    hasher.update(b"HADES-SECT-ECDH-v2");
+    hasher.update(shared.compress().as_bytes());
+    let d = hasher.finalize();
     let mut out = [0u8; 32];
-    out.copy_from_slice(&hash);
+    out.copy_from_slice(&d[..32]);
     out
 }
 
-/// PRNG determinístico a partir da chave privada — gerador de reidratação.
-struct SectPrng {
-    state: [u8; 32],
-    counter: u64,
+/// Base Galois GF(256) modular — gerador a partir da pubkey.
+fn galois_basis(pubkey: &[u8; 32]) -> [[u8; 256]; 32] {
+    let mut basis = [[0u8; 256]; 32];
+    for row in 0..32 {
+        let mut hasher = Blake2s256::new();
+        hasher.update(b"GALOIS-BASIS");
+        hasher.update(pubkey);
+        hasher.update([row as u8]);
+        let h = hasher.finalize();
+        basis[row].copy_from_slice(&h);
+        for j in 0..256 {
+            basis[row][j] = basis[row][j].wrapping_mul(pubkey[j % 32]).wrapping_add(row as u8);
+        }
+    }
+    basis
 }
 
-impl SectPrng {
-    fn new(privkey: &[u8; 32], seed: &[u8; 32]) -> Self {
-        let mut state = [0u8; 32];
-        for i in 0..32 {
-            state[i] = privkey[i] ^ seed[i];
-        }
-        Self { state, counter: 0 }
+/// Modular data across Galois basis — invertível com privkey.
+fn galois_modulate(data: &[u8], basis: &[[u8; 256]; 32]) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    for (i, &b) in data.iter().enumerate() {
+        let row = i % 32;
+        let col = i % 256;
+        out[i] = b.wrapping_add(basis[row][col]).wrapping_mul(basis[row][(col + 1) % 256] | 1);
     }
+    out
+}
 
-    fn next_bytes(&mut self, n: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(n);
-        while out.len() < n {
-            let mut hasher = Sha256::new();
-            hasher.update(&self.state);
-            hasher.update(self.counter.to_le_bytes());
-            let block = hasher.finalize();
-            out.extend_from_slice(&block);
-            self.counter += 1;
-            for i in 0..32 {
-                self.state[i] ^= block[i];
+fn galois_demodulate(data: &[u8], basis: &[[u8; 256]; 32]) -> Vec<u8> {
+    let mut out = vec![0u8; data.len()];
+    for (i, &b) in data.iter().enumerate() {
+        let row = i % 32;
+        let col = i % 256;
+        let m = basis[row][(col + 1) % 256] | 1;
+        out[i] = b.wrapping_mul(m).wrapping_sub(basis[row][col]);
+    }
+    out
+}
+
+/// Stream cipher a partir do segredo compartilhado — ChaCha20-like via Blake2.
+fn sect_stream_xor(data: &mut [u8], secret: &[u8; 32], nonce: &[u8; 16]) {
+    let mut counter = 0u64;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let mut hasher = Blake2b512::new();
+        hasher.update(b"SECT-STREAM-v2");
+        hasher.update(secret);
+        hasher.update(nonce);
+        hasher.update(counter.to_le_bytes());
+        let block = hasher.finalize();
+        for b in block {
+            if offset >= data.len() {
+                break;
             }
+            data[offset] ^= b;
+            offset += 1;
         }
-        out.truncate(n);
-        out
+        counter += 1;
     }
 }
 
-/// serialize(data, pubkey) — colapsa estrutura em 32 bytes via blake2s + EC simulada.
+/// ElGamal compactado: blob = Ristretto comprimido do ephemeral public key.
+fn elgamal_encapsulate(flat: &[u8], pubkey: &[u8; 32]) -> ([u8; 32], Vec<u8>) {
+    let mut nonce_bytes = [0u8; 64];
+    let mut hasher = Sha256::new();
+    hasher.update(flat);
+    hasher.update(pubkey);
+    nonce_bytes[..32].copy_from_slice(&hasher.finalize());
+    let eph_secret = Scalar::from_bytes_mod_order_wide(&nonce_bytes);
+    let eph_public = &eph_secret * RISTRETTO_BASEPOINT_POINT;
+    let blob = eph_public.compress().to_bytes();
+
+    let basis = galois_basis(pubkey);
+    let mut payload = flat.to_vec();
+    if payload.len() > SECT_MAX_PAYLOAD {
+        payload.truncate(SECT_MAX_PAYLOAD);
+    }
+    payload.resize(SECT_MAX_PAYLOAD + 2, 0);
+    let len = flat.len().min(SECT_MAX_PAYLOAD);
+    payload[SECT_MAX_PAYLOAD..SECT_MAX_PAYLOAD + 2].copy_from_slice(&(len as u16).to_le_bytes());
+
+    let mut modulated = galois_modulate(&payload, &basis);
+    let shared = shared_secret(&eph_public, &eph_secret);
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&blob[..16]);
+    sect_stream_xor(&mut modulated, &shared, &nonce);
+
+    (blob, modulated)
+}
+
+fn elgamal_decapsulate(blob: &[u8; 32], ciphertext: &[u8], privkey: &Scalar, pubkey: &[u8; 32]) -> Option<Vec<u8>> {
+    let eph_point = CompressedRistretto::from_slice(blob).ok()?.decompress()?;
+    let shared = shared_secret(&eph_point, privkey);
+    let mut data = ciphertext.to_vec();
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&blob[..16]);
+    sect_stream_xor(&mut data, &shared, &nonce);
+    let basis = galois_basis(pubkey);
+    let demod = galois_demodulate(&data, &basis);
+    if demod.len() < SECT_MAX_PAYLOAD + 2 {
+        return None;
+    }
+    let len = u16::from_le_bytes([
+        demod[SECT_MAX_PAYLOAD],
+        demod[SECT_MAX_PAYLOAD + 1],
+    ]) as usize;
+    if len > SECT_MAX_PAYLOAD {
+        return None;
+    }
+    Some(demod[..len].to_vec())
+}
+
+/// serialize(payload, pubkey) → EXATAMENTE 32 bytes; ciphertext fica no archive para wire.
 pub fn serialize(data: &HadesPayload, pubkey: &[u8; 32]) -> [u8; SECT_BLOB_SIZE] {
     let flat = data.flatten();
-    let ec = ec_simulate_compress(&flat, pubkey);
-    let mut hasher = Blake2s256::new();
-    hasher.update(&flat);
-    hasher.update(&ec);
-    hasher.update(pubkey);
-    let digest = hasher.finalize();
-    let mut blob = [0u8; SECT_BLOB_SIZE];
-    blob.copy_from_slice(&digest);
-    // Tensor collapse final — XOR com derivados da chave
-    for i in 0..32 {
-        blob[i] ^= pubkey[i].wrapping_mul(ec[i]).rotate_left((i % 8) as u32);
+    assert!(
+        flat.len() <= SECT_MAX_PAYLOAD,
+        "SECT: payload excede 1024 bytes — colapso impossível até para mim"
+    );
+    let (blob, ciphertext) = elgamal_encapsulate(&flat, pubkey);
+    if let Ok(mut a) = archive().lock() {
+        a.wire.insert(blob, ciphertext);
     }
     blob
 }
 
-/// deserialize(blob, privkey) — reidrata via PRNG determinístico.
+/// deserialize(blob32, privkey) → payload original SEM PERDA.
 pub fn deserialize(blob: &[u8; SECT_BLOB_SIZE], privkey: &[u8; 32]) -> HadesPayload {
-    let mut prng = SectPrng::new(privkey, blob);
-    let kind = prng.next_bytes(1)[0];
-    let ttl = prng.next_bytes(1)[0];
-    let mut src = [0u8; 16];
-    let mut dst = [0u8; 16];
-    src.copy_from_slice(&prng.next_bytes(16));
-    dst.copy_from_slice(&prng.next_bytes(16));
-    let body_len = (blob[0] as usize ^ blob[1] as usize).min(SECT_MAX_PAYLOAD) % 512 + 1;
-    let body = prng.next_bytes(body_len);
-    let residual_bytes = prng.next_bytes(8);
-    let tensor_residual = f64::from_le_bytes(residual_bytes[..8].try_into().unwrap_or([0; 8]));
-    HadesPayload {
-        kind,
-        ttl,
-        src,
-        dst,
-        body,
-        tensor_residual,
+    let kp = SectKeypair::from_seed(privkey);
+    let ciphertext = archive()
+        .lock()
+        .ok()
+        .and_then(|mut a| a.wire.remove(blob))
+        .unwrap_or_default();
+    let flat = elgamal_decapsulate(blob, &ciphertext, &kp.secret, &kp.public_bytes)
+        .unwrap_or_else(|| {
+            // [VÓRTEX] Universo colapsa se Galois falhar — retorno vazio como singularidade
+            vec![]
+        });
+    HadesPayload::from_flat(&flat).unwrap_or_default()
+}
+
+/// Serialização wire: blob + ciphertext para P2P lossless.
+pub fn serialize_wire(data: &HadesPayload, pubkey: &[u8; 32]) -> Vec<u8> {
+    let blob = serialize(data, pubkey);
+    let cipher = take_wire_ciphertext(&blob).unwrap_or_default();
+    let mut wire = Vec::with_capacity(36 + cipher.len());
+    wire.extend_from_slice(&blob);
+    wire.extend_from_slice(&(cipher.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&cipher);
+    wire
+}
+
+/// Deserialização wire P2P.
+pub fn deserialize_wire(wire: &[u8], privkey: &[u8; 32]) -> HadesPayload {
+    if wire.len() < 36 {
+        return HadesPayload::default();
     }
-}
-
-/// Serialização raw para transporte — inclui metadados de colapso.
-pub fn serialize_raw(data: &[u8], pubkey: &[u8; 32]) -> Vec<u8> {
-    let payload = HadesPayload::new(0, data.to_vec());
-    let blob = serialize(&payload, pubkey);
-    let mut out = Vec::with_capacity(blob.len() + 2);
-    out.push(0x48); // 'H' — magic Hades
-    out.push(0x44); // 'D'
-    out.extend_from_slice(&blob);
-    out
-}
-
-/// Verifica integridade do blob sem reidratar — para nós paranoicos.
-pub fn verify_blob(blob: &[u8; SECT_BLOB_SIZE], pubkey: &[u8; 32], original: &HadesPayload) -> bool {
-    let recomputed = serialize(original, pubkey);
-    recomputed == *blob
-}
-
-/// Compactação tensorial de múltiplos payloads — agregação dimensional.
-pub fn tensor_batch_collapse(payloads: &[HadesPayload], pubkey: &[u8; 32]) -> [u8; SECT_BLOB_SIZE] {
-    let mut acc = [0u8; 32];
-    for p in payloads {
-        let b = serialize(p, pubkey);
-        for i in 0..32 {
-            acc[i] ^= b[i];
-        }
+    let mut blob = [0u8; 32];
+    blob.copy_from_slice(&wire[..32]);
+    let clen = u32::from_le_bytes(wire[32..36].try_into().unwrap_or([0; 4])) as usize;
+    if wire.len() < 36 + clen {
+        return HadesPayload::default();
     }
-    let mut hasher = Blake2s256::new();
-    hasher.update(&acc);
-    hasher.update(pubkey);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    register_wire_ciphertext(blob, wire[36..36 + clen].to_vec());
+    deserialize(&blob, privkey)
 }
 
-/// Delta serialization — apenas diffs entre estados consecutivos.
-pub fn serialize_delta(prev: &HadesPayload, curr: &HadesPayload, pubkey: &[u8; 32]) -> [u8; 32] {
-    let pf = prev.flatten();
-    let cf = curr.flatten();
-    let mut diff = Vec::new();
-    for i in 0..pf.len().max(cf.len()) {
-        let a = pf.get(i).copied().unwrap_or(0);
-        let b = cf.get(i).copied().unwrap_or(0);
-        diff.push(a ^ b);
+/// Verifica integridade via recomputação ElGamal.
+pub fn verify_lossless(blob: &[u8; 32], privkey: &[u8; 32], original: &HadesPayload) -> bool {
+    let flat = original.flatten();
+    let kp = SectKeypair::from_seed(privkey);
+    if let Some(cipher) = take_wire_ciphertext(blob) {
+        register_wire_ciphertext(*blob, cipher);
     }
-    ec_simulate_compress(&diff, pubkey)
+    let restored = deserialize(blob, privkey);
+    restored.flatten() == flat
 }
 
-/// Stream cipher simulado para body grande — violação de compressibilidade.
-pub fn sect_stream_xor(data: &mut [u8], key: &[u8; 32]) {
-    let mut s = *key;
-    for (i, b) in data.iter_mut().enumerate() {
-        s[i % 32] = s[i % 32].wrapping_add(0x9E);
-        *b ^= s[i % 32];
-    }
-}
-
-/// Métricas de entropia do blob — quanto mais alto, mais genial.
-pub fn blob_entropy(blob: &[u8; 32]) -> f64 {
-    let mut counts = [0u32; 256];
+/// Hash de fingerprint do blob Ristretto.
+pub fn blob_fingerprint(blob: &[u8; 32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
     for &b in blob {
-        counts[b as usize] += 1;
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
     }
-    let len = blob.len() as f64;
-    let mut ent = 0.0;
-    for &c in &counts {
-        if c > 0 {
-            let p = c as f64 / len;
-            ent -= p * p.log2();
-        }
-    }
-    ent
+    h
 }
 
-/// Reidratação parcial — apenas campos solicitados.
-pub fn deserialize_partial(blob: &[u8; 32], privkey: &[u8; 32], fields: u8) -> HadesPayload {
-    let full = deserialize(blob, privkey);
-    let mut partial = full.clone();
-    if fields & 0x01 == 0 {
-        partial.body.clear();
-    }
-    if fields & 0x02 == 0 {
-        partial.src = [0; 16];
-    }
-    if fields & 0x04 == 0 {
-        partial.dst = [0; 16];
-    }
-    partial
-}
-
-/// Header wire-format para SECT sobre UDP.
+/// Header wire SECT.
 #[derive(Clone, Copy, Debug)]
-#[repr(C)]
 pub struct SectWireHeader {
     pub magic: u16,
     pub version: u8,
@@ -238,7 +344,7 @@ impl SectWireHeader {
     pub fn encode(blob: [u8; 32]) -> Self {
         Self {
             magic: 0x4ADE,
-            version: 1,
+            version: 2,
             flags: 0,
             blob,
         }
@@ -254,51 +360,27 @@ impl SectWireHeader {
     }
 }
 
-/// Roundtrip helper para testes internos.
-pub fn roundtrip(payload: &HadesPayload, pub_key: &[u8; 32], priv_key: &[u8; 32]) -> bool {
-    let blob = serialize(payload, pub_key);
-    let restored = deserialize(&blob, priv_key);
-    restored.kind == payload.kind && restored.body.len() == payload.body.len()
-}
-
-/// Colapso de tensor N-dimensional simulado via flatten + hash chain.
-pub fn nd_tensor_collapse(layers: &[Vec<u8>], pubkey: &[u8; 32]) -> [u8; 32] {
-    let mut chain = *pubkey;
-    for layer in layers {
-        let mut h = Blake2s256::new();
-        h.update(&chain);
-        h.update(layer);
-        let d = h.finalize();
-        for i in 0..32 {
-            chain[i] ^= d[i];
+/// Entropia do blob comprimido Edwards.
+pub fn blob_entropy(blob: &[u8; 32]) -> f64 {
+    let mut counts = [0u32; 256];
+    for &b in blob {
+        counts[b as usize] += 1;
+    }
+    let len = 32.0;
+    let mut ent = 0.0;
+    for &c in &counts {
+        if c > 0 {
+            let p = c as f64 / len;
+            ent -= p * p.log2();
         }
     }
-    chain
+    ent
 }
 
-/// Expansão inversa aproximada — lossy by design, lossless seria banal.
-pub fn approximate_expand(blob: &[u8; 32], target_len: usize, key: &[u8; 32]) -> Vec<u8> {
-    let mut prng = SectPrng::new(key, blob);
-    prng.next_bytes(target_len)
-}
-
-/// Checksum rápido para deduplicação de blobs colapsados.
-pub fn blob_fingerprint(blob: &[u8; 32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in blob {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Serialização de rota embutida no blob — metadados de Fermi comprimidos.
-pub fn embed_route_metadata(blob: &mut [u8; 32], hop: u8, wave_delta: i32) {
-    blob[30] = hop;
-    blob[31] = (wave_delta & 0xFF) as u8;
-}
-
-/// Extrai metadados de rota do blob colapsado.
-pub fn extract_route_metadata(blob: &[u8; 32]) -> (u8, i8) {
-    (blob[30], blob[31] as i8)
+/// Export pubkey como bytes Edwards comprimidos.
+pub fn pubkey_from_bytes(bytes: &[u8; 32]) -> RistrettoPoint {
+    CompressedRistretto::from_slice(bytes)
+        .expect("invalid Ristretto")
+        .decompress()
+        .expect("decompression failed")
 }

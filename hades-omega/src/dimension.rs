@@ -1,10 +1,81 @@
-//! Dimensão 4 — Doutor Vórtex
-//! Einstein usou 4D para gravidade; eu uso para FEC preditivo e paridade temporal.
+//! Dimensão 4 v2 — FEC Reed-Solomon com causalidade inversa
+//! Doutor Vórtex: paridade XOR é fissão incompleta; RS é reator estável.
 
 use crate::generated_constants::{self, PREDICTION_PHASE_COUNT};
+use reed_solomon_erasure::galois_8::ReedSolomon;
 
 pub const TEMPORAL_SLICES: usize = 64;
 pub const PARADOX_BUFFER: usize = 256;
+pub const RS_DATA_SHARDS: usize = 4;
+pub const RS_PARITY_SHARDS: usize = 2;
+pub const RS_SHARD_SIZE: usize = 256;
+
+/// FEC 4D com Reed-Solomon real — paridade de N enviada com N+1 (causalidade inversa).
+pub struct ReedSolomon4D {
+    rs: ReedSolomon,
+    pub pending_parity: Option<Vec<u8>>,
+    pub block_seq: u64,
+    pub negative_delay_ns: i64,
+}
+
+impl ReedSolomon4D {
+    pub fn new() -> Self {
+        Self {
+            rs: ReedSolomon::new(RS_DATA_SHARDS, RS_PARITY_SHARDS)
+                .expect("Vandermonde invertível ou universo colapsou"),
+            pending_parity: None,
+            block_seq: 0,
+            negative_delay_ns: 0,
+        }
+    }
+
+    /// Codifica shards de dados; retém paridade para pacote N+1 (delay negativo).
+    pub fn encode_block(&mut self, data: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let chunk = data.len() / RS_DATA_SHARDS + 1;
+        let mut shards: Vec<Vec<u8>> = (0..RS_DATA_SHARDS + RS_PARITY_SHARDS)
+            .map(|_| vec![0u8; chunk.max(RS_SHARD_SIZE)])
+            .collect();
+        for (i, shard) in shards.iter_mut().take(RS_DATA_SHARDS).enumerate() {
+            let start = i * chunk;
+            let end = (start + chunk).min(data.len());
+            if start < data.len() {
+                shard[..end - start].copy_from_slice(&data[start..end]);
+            }
+        }
+        self.rs.encode(&mut shards).expect("RS encode");
+        let parity = shards[RS_DATA_SHARDS].clone();
+        if let Some(prev) = self.pending_parity.take() {
+            self.negative_delay_ns = -(prev.len() as i64 * 1000);
+        }
+        self.pending_parity = Some(parity.clone());
+        self.block_seq += 1;
+        (shards, parity)
+    }
+
+    /// Paridade do bloco anterior com timestamp negativo — causalidade inversa.
+    pub fn take_retrocausal_parity(&mut self) -> Option<(Vec<u8>, i64)> {
+        self.pending_parity.take().map(|p| (p, self.negative_delay_ns))
+    }
+
+    /// Reconstrói dados a partir de shards (alguns podem estar corrompidos/ausentes).
+    pub fn reconstruct(&self, mut shards: Vec<Option<Vec<u8>>>) -> Option<Vec<u8>> {
+        if shards.len() != RS_DATA_SHARDS + RS_PARITY_SHARDS {
+            return None;
+        }
+        self.rs.reconstruct(&mut shards).ok()?;
+        let mut out = Vec::new();
+        for shard in shards.into_iter().take(RS_DATA_SHARDS).flatten() {
+            out.extend_from_slice(&shard);
+        }
+        Some(out)
+    }
+}
+
+impl Default for ReedSolomon4D {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Slice temporal — unidade de paridade negativa.
 #[derive(Clone, Copy, Debug, Default)]

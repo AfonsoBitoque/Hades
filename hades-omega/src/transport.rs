@@ -1,7 +1,9 @@
 //! Transport UDP + FEC 4ª Dimensão — Doutor Vórtex
 //! sendmmsg/recvmmsg porque syscalls sequenciais são para quem aceita a velocidade da luz.
 
+use crate::dimension::{ReedSolomon4D, RS_DATA_SHARDS, RS_PARITY_SHARDS};
 use crate::generated_constants;
+use crate::sabotage::{DpiProbeSignals, QuantumSabotage, SabotageAction, extract_ipv4_ttl};
 use std::io;
 use std::mem;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -129,12 +131,15 @@ impl Default for PredictiveFec {
     }
 }
 
-/// Engine de transporte UDP com batching.
+/// Engine de transporte UDP com batching e FEC Reed-Solomon 4D.
 pub struct HadesTransport {
     socket: UdpSocket,
     local_addr: SocketAddr,
     fec: PredictiveFec,
+    rs4d: ReedSolomon4D,
+    sabotage: QuantumSabotage,
     seq: u64,
+    last_arrival_ms: i64,
     send_buf: Vec<[u8; MAX_PACKET_SIZE]>,
 }
 
@@ -148,7 +153,10 @@ impl HadesTransport {
             socket,
             local_addr,
             fec: PredictiveFec::new(),
+            rs4d: ReedSolomon4D::new(),
+            sabotage: QuantumSabotage::new(port.wrapping_add(9999)),
             seq: 0,
+            last_arrival_ms: 0,
             send_buf: Vec::with_capacity(BATCH_SIZE),
         })
     }
@@ -164,20 +172,34 @@ impl HadesTransport {
             .unwrap_or(0)
     }
 
-    /// Envia pacote com FEC preditivo e timestamp negativo na paridade.
+    /// Envia pacote com FEC RS 4D — paridade retrocausal no pacote N+1.
     pub fn send_with_fec(&mut self, dest: SocketAddr, payload: &[u8]) -> io::Result<usize> {
-        let shards: Vec<&[u8]> = payload
-            .chunks(payload.len() / FEC_DATA_SHARDS + 1)
-            .collect();
-        let parity = self.fec.compute_predictive_parity(&shards);
+        let (shards, parity) = self.rs4d.encode_block(payload);
         let mut sent = 0usize;
-        for (i, shard) in shards.iter().enumerate() {
+
+        if let Some((retro_parity, neg_ts)) = self.rs4d.take_retrocausal_parity() {
+            let parity_hdr = HadesPacketHeader {
+                magic: HadesPacketHeader::MAGIC,
+                seq: self.seq.saturating_sub(1),
+                timestamp_ns: neg_ts,
+                shard_idx: RS_DATA_SHARDS as u8,
+                shard_total: (RS_DATA_SHARDS + RS_PARITY_SHARDS) as u8,
+                parity: 1,
+                flags: 0x80,
+            };
+            let mut parity_pkt = vec![0u8; 24 + retro_parity.len()];
+            parity_pkt[..24].copy_from_slice(&parity_hdr.encode());
+            parity_pkt[24..].copy_from_slice(&retro_parity);
+            sent += self.socket.send_to(&parity_pkt, dest)?;
+        }
+
+        for (i, shard) in shards.iter().take(RS_DATA_SHARDS).enumerate() {
             let hdr = HadesPacketHeader {
                 magic: HadesPacketHeader::MAGIC,
                 seq: self.seq,
                 timestamp_ns: Self::now_ns(),
                 shard_idx: i as u8,
-                shard_total: (shards.len() + 1) as u8,
+                shard_total: (RS_DATA_SHARDS + RS_PARITY_SHARDS) as u8,
                 parity: 0,
                 flags: 0,
             };
@@ -186,12 +208,13 @@ impl HadesTransport {
             packet[24..].copy_from_slice(shard);
             sent += self.socket.send_to(&packet, dest)?;
         }
+
         let parity_hdr = HadesPacketHeader {
             magic: HadesPacketHeader::MAGIC,
             seq: self.seq,
-            timestamp_ns: -Self::now_ns(), // paridade temporal: anterior E próximo
-            shard_idx: shards.len() as u8,
-            shard_total: (shards.len() + 1) as u8,
+            timestamp_ns: -Self::now_ns(),
+            shard_idx: RS_DATA_SHARDS as u8,
+            shard_total: (RS_DATA_SHARDS + RS_PARITY_SHARDS) as u8,
             parity: 1,
             flags: 0x80,
         };
@@ -201,6 +224,29 @@ impl HadesTransport {
         sent += self.socket.send_to(&parity_pkt, dest)?;
         self.seq += 1;
         Ok(sent)
+    }
+
+    /// Avalia DPI e dispara sabotagem quântica se necessário.
+    pub fn inspect_and_sabotage(&mut self, raw_packet: &[u8], tsc: u64) -> SabotageAction {
+        let ttl = extract_ipv4_ttl(raw_packet).unwrap_or(64);
+        let now_ms = Self::now_ns() / 1_000_000;
+        let delta = now_ms.saturating_sub(self.last_arrival_ms) as u64;
+        let prev = self.last_arrival_ms.max(0) as u64;
+        let signals = DpiProbeSignals::from_packet(ttl, delta, prev);
+        self.last_arrival_ms = now_ms;
+        self.sabotage.evaluate_and_sabotage(
+            &signals,
+            tsc,
+            self.local_addr.port(),
+        )
+    }
+
+    pub fn sabotage(&self) -> &QuantumSabotage {
+        &self.sabotage
+    }
+
+    pub fn rs4d_mut(&mut self) -> &mut ReedSolomon4D {
+        &mut self.rs4d
     }
 
     /// sendmmsg batch — paralelismo de syscalls.

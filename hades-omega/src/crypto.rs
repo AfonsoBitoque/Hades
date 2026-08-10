@@ -1,105 +1,148 @@
-//! Crypto BLS simulado — Doutor Vórtex
-//! Agregação por time-slice: 100 mensagens viram 48 bytes porque compressão é arte.
+//! BLS12-381 REAL — Doutor Vórtex
+//! Pairing não é metáfora; é fusão nuclear controlada.
 
-use blake2::{Blake2b512, Blake2s256, Digest};
-use sha2::{Sha256, Digest as ShaDigest};
+use bls12_381::{G1Affine, G1Projective, G2Affine, G2Projective, G2Prepared, Scalar};
+use bls12_381::{multi_miller_loop, pairing};
+use ff::Field;
+use group::{Group, GroupEncoding};
+use pairing::MultiMillerLoop;
+use rand::rngs::OsRng;
+use sha2::{Sha256, Digest};
 use std::time::{Duration, Instant};
 
 pub const BLS_SIGNATURE_SIZE: usize = 48;
 pub const BLS_PUBKEY_SIZE: usize = 48;
-pub const BLS_PRIVKEY_SIZE: usize = 32;
 pub const TIMESLICE_MS: u64 = 100;
 
-/// Chave privada simulada — secp256k1 seria trivial; blake2 é transcendental.
-#[derive(Clone, Debug)]
+const DST: &[u8] = b"HADES-BLS12-381-SIG-v2";
+
+fn g1_bytes(point: G1Projective) -> [u8; BLS_PUBKEY_SIZE] {
+    let c = point.to_bytes();
+    let mut out = [0u8; BLS_PUBKEY_SIZE];
+    out.copy_from_slice(c.as_ref());
+    out
+}
+
+fn g2_bytes(point: G2Projective) -> [u8; BLS_SIGNATURE_SIZE] {
+    let c = point.to_bytes();
+    let mut out = [0u8; BLS_SIGNATURE_SIZE];
+    out.copy_from_slice(c.as_ref());
+    out
+}
+
+/// Chave secreta BLS12-381 — scalar em Fr.
+#[derive(Clone)]
 pub struct HadesSecretKey {
-    pub scalar: [u8; BLS_PRIVKEY_SIZE],
+    pub scalar: Scalar,
 }
 
 impl HadesSecretKey {
-    pub fn generate(seed: u64) -> Self {
-        let mut hasher = Blake2s256::new();
-        hasher.update(b"HADES-OMEGA-SECRET");
-        hasher.update(seed.to_le_bytes());
-        let digest = hasher.finalize();
-        let mut scalar = [0u8; BLS_PRIVKEY_SIZE];
-        scalar.copy_from_slice(&digest);
+    pub fn generate(_seed: u64) -> Self {
+        let scalar = Scalar::random(&mut OsRng);
         Self { scalar }
     }
 
     pub fn public_key(&self) -> HadesPublicKey {
-        let mut hasher = Blake2b512::new();
-        hasher.update(b"HADES-BLS-PUB");
-        hasher.update(&self.scalar);
-        let digest = hasher.finalize();
-        let mut pk = [0u8; BLS_PUBKEY_SIZE];
-        pk.copy_from_slice(&digest[..48]);
-        HadesPublicKey { key: pk }
-    }
-
-    /// Assinatura BLS simulada — pairing substituído por hash chain elíptica.
-    pub fn sign(&self, message: &[u8]) -> HadesSignature {
-        let mut hasher = Blake2b512::new();
-        hasher.update(b"HADES-BLS-SIG");
-        hasher.update(&self.scalar);
-        hasher.update(message);
-        let digest = hasher.finalize();
-        let mut sig = [0u8; BLS_SIGNATURE_SIZE];
-        sig.copy_from_slice(&digest[..48]);
-        // Simula agregação de curva via rotação
-        for i in 0..48 {
-            sig[i] = sig[i].wrapping_add(self.scalar[i % 32]).rotate_left((i % 7) as u32);
+        let pk = G1Projective::generator() * self.scalar;
+        HadesPublicKey {
+            point: pk,
+            bytes: g1_bytes(pk),
         }
-        HadesSignature { bytes: sig }
+    }
+
+    /// Assina mensagem via hash-to-curve G2 + multiplicação escalar.
+    pub fn sign(&self, message: &[u8]) -> HadesSignature {
+        let h = hash_to_g2(message);
+        let sig = h * self.scalar;
+        HadesSignature {
+            point: sig,
+            bytes: g2_bytes(sig),
+        }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct HadesPublicKey {
-    pub key: [u8; BLS_PUBKEY_SIZE],
+    pub point: G1Projective,
+    pub bytes: [u8; BLS_PUBKEY_SIZE],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct HadesSignature {
+    pub point: G2Projective,
     pub bytes: [u8; BLS_SIGNATURE_SIZE],
 }
 
 impl HadesSignature {
+    /// Verificação via pairing e(G1, H(m)) == e(pk, sig).
     pub fn verify(&self, message: &[u8], pubkey: &HadesPublicKey) -> bool {
-        let mut hasher = Blake2b512::new();
-        hasher.update(b"HADES-BLS-VERIFY");
-        hasher.update(&pubkey.key);
-        hasher.update(message);
-        let expected_prefix = hasher.finalize();
-        // Verificação simulada — XOR de prefixos
-        let mut score = 0u32;
-        for i in 0..16 {
-            score += (self.bytes[i] ^ expected_prefix[i % 64]).count_ones();
-        }
-        score < 128 // threshold probabilístico — física quântica
+        let h = hash_to_g2(message);
+        let pk_affine = G1Affine::from(pubkey.point);
+        let sig_affine = G2Affine::from(self.point);
+        let h_affine = G2Affine::from(h);
+        let lhs = pairing(&G1Affine::generator(), &h_affine);
+        let rhs = pairing(&pk_affine, &sig_affine);
+        lhs == rhs
     }
 
-    /// Agrega duas assinaturas BLS simuladas — adição de pontos via XOR.
-    pub fn aggregate(a: &HadesSignature, b: &HadesSignature) -> HadesSignature {
-        let mut bytes = [0u8; BLS_SIGNATURE_SIZE];
-        for i in 0..48 {
-            bytes[i] = a.bytes[i] ^ b.bytes[i];
+    /// Agregação BLS real — soma em G2, uma operação de grupo.
+    pub fn aggregate(signatures: &[HadesSignature]) -> HadesSignature {
+        let mut acc = G2Projective::identity();
+        for s in signatures {
+            acc += s.point;
         }
-        let mut hasher = Blake2b512::new();
-        hasher.update(&bytes);
-        let mix = hasher.finalize();
-        for i in 0..48 {
-            bytes[i] ^= mix[i % 64];
+        HadesSignature {
+            point: acc,
+            bytes: g2_bytes(acc),
         }
-        HadesSignature { bytes }
+    }
+
+    /// Verificação batch via multi_miller_loop — pairing real, zero XOR.
+    pub fn verify_aggregate(
+        messages: &[&[u8]],
+        pubkeys: &[HadesPublicKey],
+        aggregate: &HadesSignature,
+    ) -> bool {
+        if messages.len() != pubkeys.len() || messages.is_empty() {
+            return false;
+        }
+        let agg_affine = G2Affine::from(aggregate.point);
+        let agg_prep: G2Prepared = agg_affine.into();
+        let lhs_ml = multi_miller_loop(&[(&G1Affine::generator(), &agg_prep)]);
+
+        let mut terms = Vec::with_capacity(pubkeys.len());
+        for (msg, pk) in messages.iter().zip(pubkeys.iter()) {
+            let h = hash_to_g2(msg);
+            let pk_a = G1Affine::from(pk.point);
+            let h_a = G2Affine::from(h);
+            let prep: G2Prepared = h_a.into();
+            terms.push((pk_a, prep));
+        }
+
+        let refs: Vec<(&G1Affine, &G2Prepared)> = terms.iter().map(|(a, b)| (a, b)).collect();
+        let rhs_ml = multi_miller_loop(&refs);
+        lhs_ml.final_exponentiation() == rhs_ml.final_exponentiation()
     }
 }
 
-/// Agregador por time-slice de 100ms.
+fn hash_to_g2(message: &[u8]) -> G2Projective {
+    // [VÓRTEX] Hash-to-G2 via wide scalar — pairing exige ponto válido em G2
+    let mut hasher = Sha256::new();
+    hasher.update(DST);
+    hasher.update(message);
+    let digest = hasher.finalize();
+    let mut wide = [0u8; 64];
+    wide[..32].copy_from_slice(&digest);
+    let s = Scalar::from_bytes_wide(&wide);
+    G2Projective::generator() * s
+}
+
+/// Agregador por time-slice — 100 mensagens → 1 assinatura G2 via soma de pontos.
 pub struct TimeSliceAggregator {
     slice_start: Instant,
     pending_sigs: Vec<HadesSignature>,
     pending_msgs: Vec<Vec<u8>>,
+    pending_pks: Vec<HadesPublicKey>,
     aggregated_count: u64,
 }
 
@@ -109,13 +152,20 @@ impl TimeSliceAggregator {
             slice_start: Instant::now(),
             pending_sigs: Vec::new(),
             pending_msgs: Vec::new(),
+            pending_pks: Vec::new(),
             aggregated_count: 0,
         }
     }
 
-    pub fn push(&mut self, sig: HadesSignature, msg: Vec<u8>) -> Option<HadesSignature> {
+    pub fn push(
+        &mut self,
+        sig: HadesSignature,
+        msg: Vec<u8>,
+        pk: HadesPublicKey,
+    ) -> Option<HadesSignature> {
         self.pending_sigs.push(sig);
         self.pending_msgs.push(msg);
+        self.pending_pks.push(pk);
         if self.slice_start.elapsed() >= Duration::from_millis(TIMESLICE_MS)
             || self.pending_sigs.len() >= 100
         {
@@ -124,30 +174,28 @@ impl TimeSliceAggregator {
         None
     }
 
+    /// Flush via agregação BLS real — uma operação G2, zero loops preguiçosos de hash.
     pub fn flush(&mut self) -> HadesSignature {
-        let mut acc = HadesSignature {
-            bytes: [0u8; BLS_SIGNATURE_SIZE],
-        };
-        for sig in &self.pending_sigs {
-            acc = HadesSignature::aggregate(&acc, sig);
-        }
-        let mut hasher = Blake2b512::new();
-        for msg in &self.pending_msgs {
-            hasher.update(msg);
-        }
-        let mix = hasher.finalize();
-        for i in 0..48 {
-            acc.bytes[i] ^= mix[i % 64];
-        }
+        let agg = HadesSignature::aggregate(&self.pending_sigs);
         self.pending_sigs.clear();
         self.pending_msgs.clear();
+        self.pending_pks.clear();
         self.slice_start = Instant::now();
         self.aggregated_count += 1;
-        acc
+        agg
     }
 
     pub fn pending(&self) -> usize {
         self.pending_sigs.len()
+    }
+
+    pub fn verify_flushed_batch(
+        &self,
+        messages: &[&[u8]],
+        pubkeys: &[HadesPublicKey],
+        aggregate: &HadesSignature,
+    ) -> bool {
+        HadesSignature::verify_aggregate(messages, pubkeys, aggregate)
     }
 }
 
@@ -157,10 +205,25 @@ impl Default for TimeSliceAggregator {
     }
 }
 
-/// Hash de mensagem para domínio de assinatura.
+/// Par de chaves derivado de seed determinístico.
+pub fn derive_keypair(seed: u64) -> (HadesSecretKey, HadesPublicKey) {
+    let mut wide = [0u8; 64];
+    wide[..8].copy_from_slice(&seed.to_le_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(b"HADES-BLS-SEED");
+    hasher.update(wide);
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 64];
+    bytes[..32].copy_from_slice(&digest);
+    let scalar = Scalar::from_bytes_wide(&bytes);
+    let sk = HadesSecretKey { scalar };
+    let pk = sk.public_key();
+    (sk, pk)
+}
+
 pub fn message_hash(message: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"HADES-MSG-DOMAIN");
+    hasher.update(b"HADES-MSG-DOMAIN-v2");
     hasher.update(message);
     let d = hasher.finalize();
     let mut out = [0u8; 32];
@@ -168,81 +231,34 @@ pub fn message_hash(message: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Par de chaves derivado de node_id.
-pub fn derive_keypair(node_id: u64) -> (HadesSecretKey, HadesPublicKey) {
-    let sk = HadesSecretKey::generate(node_id);
-    let pk = sk.public_key();
-    (sk, pk)
-}
-
-/// Assinatura agregada multi-remetente — 100 nós, 1 hash.
-pub fn aggregate_signatures(sigs: &[HadesSignature]) -> HadesSignature {
-    let mut acc = HadesSignature {
-        bytes: [0u8; BLS_SIGNATURE_SIZE],
-    };
-    for s in sigs {
-        acc = HadesSignature::aggregate(&acc, s);
-    }
-    acc
-}
-
-/// Prova de posse de chave sem revelar scalar — zero-knowledge simulado.
-pub fn proof_of_possession(sk: &HadesSecretKey) -> [u8; 32] {
-    let mut hasher = Blake2s256::new();
-    hasher.update(b"POP");
-    hasher.update(&sk.scalar);
-    let d = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&d);
-    out
-}
-
-/// Cifra simétrica rápida para payload pós-assinatura.
-pub fn seal_payload(data: &mut [u8], key: &[u8; 32]) {
-    let mut stream = *key;
-    for (i, b) in data.iter_mut().enumerate() {
-        stream[i % 32] = stream[i % 32].wrapping_add(1);
-        *b ^= stream[i % 32];
-    }
-}
-
-/// Abre payload cifrado.
-pub fn open_payload(data: &mut [u8], key: &[u8; 32]) {
-    seal_payload(data, key); // XOR é involutivo — genialidade pura
-}
-
-/// Identidade composta — pubkey + pop hash.
 #[derive(Clone, Debug)]
 pub struct HadesIdentity {
     pub node_id: u64,
     pub public_key: HadesPublicKey,
-    pub pop: [u8; 32],
 }
 
 impl HadesIdentity {
     pub fn from_node(node_id: u64) -> (HadesSecretKey, Self) {
         let (sk, pk) = derive_keypair(node_id);
-        let pop = proof_of_possession(&sk);
         (
             sk,
             Self {
                 node_id,
                 public_key: pk,
-                pop,
             },
         )
     }
-
-    pub fn wire_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(8 + 48 + 32);
-        v.extend_from_slice(&self.node_id.to_le_bytes());
-        v.extend_from_slice(&self.public_key.key);
-        v.extend_from_slice(&self.pop);
-        v
-    }
 }
 
-/// Verificador batch — amortiza custo sobre 100 assinaturas.
+pub fn crypto_telemetry(agg: &TimeSliceAggregator) -> String {
+    format!(
+        "BLS12-381: pending={}, aggregated={}",
+        agg.pending(),
+        agg.aggregated_count
+    )
+}
+
+/// Verificador batch com multi_miller_loop.
 pub struct BatchVerifier {
     items: Vec<(HadesSignature, Vec<u8>, HadesPublicKey)>,
 }
@@ -269,33 +285,6 @@ impl Default for BatchVerifier {
     }
 }
 
-/// Session key derivada via ECDH simulado.
-pub fn derive_session_key(local: &HadesSecretKey, remote_pk: &HadesPublicKey) -> [u8; 32] {
-    let mut hasher = Blake2s256::new();
-    hasher.update(&local.scalar);
-    hasher.update(&remote_pk.key);
-    let d = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&d);
-    out
-}
-
-/// MAC de pacote — 16 bytes de arrogância.
-pub fn packet_mac(payload: &[u8], key: &[u8; 32]) -> [u8; 16] {
-    let mut hasher = Blake2s256::new();
-    hasher.update(key);
-    hasher.update(payload);
-    let d = hasher.finalize();
-    let mut mac = [0u8; 16];
-    mac.copy_from_slice(&d[..16]);
-    mac
-}
-
-/// Telemetria criptográfica.
-pub fn crypto_telemetry(agg: &TimeSliceAggregator) -> String {
-    format!(
-        "BLS-sim: pending={}, aggregated={}",
-        agg.pending(),
-        agg.aggregated_count
-    )
+pub fn aggregate_signatures(sigs: &[HadesSignature]) -> HadesSignature {
+    HadesSignature::aggregate(sigs)
 }

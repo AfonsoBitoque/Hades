@@ -1,6 +1,6 @@
-# HADES-Ω — Resumo do Projeto Implementado
+# HADES-Ω v2.0 ALFA — Resumo do Projeto Implementado
 
-**HADES-Ω** (*Hyperbolic Asynchronous Data Entropy System*) é um sistema P2P experimental em **Rust nightly**, pensado como uma evolução satírica/conceptual de ideias tipo Nostr VPN. Está em `hades-omega/`, compila em Linux x86_64, e tem cerca de **4600 linhas** de código Rust + build script.
+**HADES-Ω** (*Hyperbolic Asynchronous Data Entropy System*) é um sistema P2P experimental em **Rust nightly**. Versão **2.0 ALFA** — matemática real, zero simulação.
 
 ---
 

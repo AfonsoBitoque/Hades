@@ -1,0 +1,6 @@
+cargo:rerun-if-env-changed=HADES_LATENCY
+cargo:rerun-if-env-changed=HADES_LOSS
+cargo:rerun-if-env-changed=LATENCY_SIM
+cargo:rerun-if-env-changed=PACKET_LOSS_SIM
+cargo:rustc-env=HADES_CHR_LATENCY=42
+cargo:rustc-env=HADES_CHR_LOSS=3.14
